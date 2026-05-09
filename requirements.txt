@@ -1,0 +1,3 @@
+# GeoTrack V2 — Python Dependencies
+networkx>=3.1
+matplotlib>=3.7
