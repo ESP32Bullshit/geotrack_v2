@@ -4,6 +4,7 @@ routing.py — Routing engine and strategy pattern for GeoTrack V2.
 Contains:
   - RoutingStrategy (abstract base)
   - ControlledFlooding (default strategy)
+  - SelectiveFlooding (proposed optimised strategy)
   - SimulationEngine (orchestrator that owns the graph, nodes, and environment)
 """
 
@@ -34,13 +35,138 @@ class RoutingStrategy(ABC):
         (event_type, detail_dict) tuples describing what happened.
 
         Event types:
-          - "duplicate"   : packet discarded (already seen)
-          - "ttl_expired" : packet dropped (TTL == 0)
-          - "delivered"   : packet reached its destination
-          - "forwarded"   : packet forwarded to a neighbor
-          - "signal_loss" : transmission to a neighbor failed
+          - "duplicate"        : packet discarded (already seen)
+          - "ttl_expired"      : packet dropped (TTL == 0)
+          - "delivered"        : packet reached its destination
+          - "forwarded"        : packet forwarded to a neighbor
+          - "signal_loss"      : transmission to a neighbor failed
+          - "malicious_drop"   : packet silently dropped by malicious node
+          - "tampered"         : packet integrity corrupted by malicious node
+          - "integrity_failure": packet rejected due to failed integrity check
         """
         ...
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  Shared helpers for routing strategies
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+def _common_checks(packet, current_node, engine):
+    """
+    Run duplicate / integrity / TTL / destination checks common to all
+    strategies.  Returns (events, should_stop).  If should_stop is True
+    the caller should return the events immediately.
+    """
+    events = []
+
+    # 1. Duplicate check
+    if current_node.has_seen(packet.packet_id):
+        engine.metrics.record_duplicate()
+        events.append(("duplicate", {
+            "node": current_node.node_id,
+            "packet_id": packet.packet_id,
+        }))
+        return events, True
+
+    # Mark as seen
+    current_node.add_to_cache(packet.packet_id)
+
+    # 2. Integrity check — reject tampered packets
+    if not packet.integrity_valid:
+        engine.metrics.record_integrity_failure()
+        events.append(("integrity_failure", {
+            "node": current_node.node_id,
+            "packet_id": packet.packet_id,
+        }))
+        return events, True
+
+    # 3. TTL check
+    if packet.ttl <= 0:
+        engine.metrics.record_ttl_expiry()
+        events.append(("ttl_expired", {
+            "node": current_node.node_id,
+            "packet_id": packet.packet_id,
+        }))
+        return events, True
+
+    # 4. Destination check
+    if current_node.node_id == packet.destination_id:
+        engine.metrics.record_delivered(packet.hop_count, packet.latency_ms)
+        events.append(("delivered", {
+            "node": current_node.node_id,
+            "packet_id": packet.packet_id,
+            "hops": packet.hop_count,
+            "latency_ms": packet.latency_ms,
+        }))
+        return events, True
+
+    return events, False
+
+
+def _apply_malicious_behavior(packet, current_node, engine):
+    """
+    If the current node is malicious, randomly drop or tamper with the
+    packet.  Returns (events, should_stop).
+    """
+    events = []
+    if not current_node.is_malicious:
+        return events, False
+
+    if random.random() < 0.5:
+        # Silent drop
+        engine.metrics.record_tampered_drop()
+        events.append(("malicious_drop", {
+            "node": current_node.node_id,
+            "packet_id": packet.packet_id,
+        }))
+        return events, True
+    else:
+        # Tamper — corrupt integrity, but keep forwarding
+        packet.integrity_valid = False
+        packet.payload = "CORRUPTED PAYLOAD — INTEGRITY FAILURE"
+        events.append(("tampered", {
+            "node": current_node.node_id,
+            "packet_id": packet.packet_id,
+        }))
+        return events, False
+
+
+def _forward_to_neighbor(packet, current_node, neighbor_id, engine):
+    """
+    Attempt to forward *packet* from *current_node* to *neighbor_id*.
+    Returns list of events (may include recursive sub-events).
+    """
+    events = []
+    success_rate = engine.current_environment.success_rate
+
+    # Probabilistic transmission
+    if random.random() > success_rate:
+        engine.metrics.record_signal_loss()
+        events.append(("signal_loss", {
+            "from": current_node.node_id,
+            "to": neighbor_id,
+            "packet_id": packet.packet_id,
+        }))
+        return events
+
+    # Create forwarded copy
+    fwd = packet.copy(neighbor_id)
+
+    engine.metrics.record_forwarding_op()
+    events.append(("forwarded", {
+        "from": current_node.node_id,
+        "to": neighbor_id,
+        "packet_id": packet.packet_id,
+        "ttl_remaining": fwd.ttl,
+    }))
+
+    # Recursively route at the neighbour
+    neighbor_node = engine.nodes[neighbor_id]
+    sub_events = engine.strategy.route(fwd, neighbor_node, engine)
+    events.extend(sub_events)
+
+    return events
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -56,78 +182,145 @@ class ControlledFlooding(RoutingStrategy):
     """
 
     def route(self, packet, current_node, engine):
-        events = []
-
-        # 1. Duplicate check
-        if current_node.has_seen(packet.packet_id):
-            engine.metrics.record_duplicate()
-            events.append(("duplicate", {
-                "node": current_node.node_id,
-                "packet_id": packet.packet_id,
-            }))
+        # Common checks (duplicate, integrity, TTL, destination)
+        events, stop = _common_checks(packet, current_node, engine)
+        if stop:
             return events
 
-        # Mark as seen
-        current_node.add_to_cache(packet.packet_id)
-
-        # 2. TTL check
-        if packet.ttl <= 0:
-            engine.metrics.record_ttl_expiry()
-            events.append(("ttl_expired", {
-                "node": current_node.node_id,
-                "packet_id": packet.packet_id,
-            }))
+        # Malicious node behavior
+        mal_events, mal_stop = _apply_malicious_behavior(
+            packet, current_node, engine
+        )
+        events.extend(mal_events)
+        if mal_stop:
             return events
 
-        # 3. Destination check
-        if current_node.node_id == packet.destination_id:
-            engine.metrics.record_delivered(packet.hop_count, packet.latency_ms)
-            events.append(("delivered", {
-                "node": current_node.node_id,
-                "packet_id": packet.packet_id,
-                "hops": packet.hop_count,
-                "latency_ms": packet.latency_ms,
-            }))
-            return events
-
-        # 4. Forward to all neighbours
-        success_rate = engine.current_environment.success_rate
-
+        # Forward to ALL neighbours
         for neighbor_id in current_node.neighbors:
-            # Probabilistic transmission
-            if random.random() > success_rate:
-                engine.metrics.record_signal_loss()
-                events.append(("signal_loss", {
-                    "from": current_node.node_id,
-                    "to": neighbor_id,
-                    "packet_id": packet.packet_id,
-                }))
-                continue
-
-            # Create a forwarded copy of the packet
-            fwd = Packet.__new__(Packet)
-            fwd.packet_id = packet.packet_id
-            fwd.source_id = packet.source_id
-            fwd.destination_id = packet.destination_id
-            fwd.ttl = packet.ttl - 1
-            fwd.hop_count = packet.hop_count + 1
-            fwd.payload = packet.payload
-            fwd.timestamp = packet.timestamp
-            fwd.path = packet.path + [neighbor_id]
-
-            events.append(("forwarded", {
-                "from": current_node.node_id,
-                "to": neighbor_id,
-                "packet_id": packet.packet_id,
-                "ttl_remaining": fwd.ttl,
-            }))
-
-            # Recursively route at the neighbour
-            neighbor_node = engine.nodes[neighbor_id]
-            sub_events = engine.strategy.route(fwd, neighbor_node, engine)
-            events.extend(sub_events)
+            fwd_events = _forward_to_neighbor(
+                packet, current_node, neighbor_id, engine
+            )
+            events.extend(fwd_events)
 
         return events
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  Selective Flooding — proposed optimised strategy
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+_QUALITY_SCORE = {"strong": 3, "medium": 2, "weak": 1}
+
+
+class SelectiveFlooding(RoutingStrategy):
+    """
+    Selective flooding: instead of forwarding to all neighbours, score each
+    candidate and forward only to the top-ranked ones.
+
+    Scoring considers:
+      - Geographic progress toward the destination
+      - Link quality (strong / medium / weak)
+      - Local density (fewer neighbours = less redundancy = higher score)
+
+    Neighbours with negative geographic progress are skipped entirely.
+    """
+
+    def __init__(self, max_forwards=2):
+        self.max_forwards = max_forwards
+
+    def _score_neighbors(self, current_node, packet, engine):
+        """
+        Return a sorted list of (score, neighbor_id) for all viable
+        neighbours.  Neighbours moving away from the destination are
+        excluded.
+        """
+        dst_node = engine.nodes.get(packet.destination_id)
+        if dst_node is None:
+            return []
+
+        current_dist = math.hypot(
+            current_node.x - dst_node.x,
+            current_node.y - dst_node.y,
+        )
+
+        scored = []
+        for nid in current_node.neighbors:
+            neighbor = engine.nodes[nid]
+
+            # Geographic progress — distance reduction
+            neighbor_dist = math.hypot(
+                neighbor.x - dst_node.x,
+                neighbor.y - dst_node.y,
+            )
+            progress = current_dist - neighbor_dist
+            if progress <= 0:
+                continue  # moving away from destination — skip
+
+            # Normalise progress (0-1 range relative to current distance)
+            progress_ratio = progress / current_dist if current_dist > 0 else 0
+
+            # Link quality score
+            quality = engine.get_link_quality(current_node.node_id, nid)
+            quality_score = _QUALITY_SCORE.get(quality, 1) / 3.0
+
+            # Density penalty — fewer neighbours = higher score
+            neighbor_count = len(neighbor.neighbors)
+            density_score = 1.0 / max(neighbor_count, 1)
+
+            # Composite score
+            score = (
+                progress_ratio * 0.5
+                + quality_score * 0.3
+                + density_score * 0.2
+            )
+            scored.append((score, nid))
+
+        # Sort descending by score
+        scored.sort(reverse=True)
+        return scored
+
+    def route(self, packet, current_node, engine):
+        # Common checks (duplicate, integrity, TTL, destination)
+        events, stop = _common_checks(packet, current_node, engine)
+        if stop:
+            return events
+
+        # Malicious node behavior
+        mal_events, mal_stop = _apply_malicious_behavior(
+            packet, current_node, engine
+        )
+        events.extend(mal_events)
+        if mal_stop:
+            return events
+
+        # Score neighbours and select top N
+        scored = self._score_neighbors(current_node, packet, engine)
+        top_neighbors = [nid for _, nid in scored[:self.max_forwards]]
+
+        # If no forward-progress neighbours, fall back to best available
+        if not top_neighbors and current_node.neighbors:
+            top_neighbors = [current_node.neighbors[0]]
+
+        for neighbor_id in top_neighbors:
+            fwd_events = _forward_to_neighbor(
+                packet, current_node, neighbor_id, engine
+            )
+            events.extend(fwd_events)
+
+        return events
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  Strategy registry
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+STRATEGY_NAMES = ["Controlled Flooding", "Selective Flooding"]
+
+STRATEGIES = {
+    "Controlled Flooding": ControlledFlooding,
+    "Selective Flooding": SelectiveFlooding,
+}
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -146,6 +339,21 @@ class SimulationEngine:
         self.metrics = MetricsTracker()
         self.last_events = []                  # most recent simulation run events
         self.last_packet = None                # most recent packet (for replay)
+
+    # ── Strategy management ──────────────────────────────────────────────
+
+    def set_strategy(self, name, **kwargs):
+        """Switch the active routing strategy by name."""
+        cls = STRATEGIES.get(name)
+        if cls:
+            self.strategy = cls(**kwargs)
+
+    def get_strategy_name(self):
+        """Return the human-readable name of the active strategy."""
+        for name, cls in STRATEGIES.items():
+            if isinstance(self.strategy, cls):
+                return name
+        return "Unknown"
 
     # ── Node management ──────────────────────────────────────────────────
 

@@ -2,11 +2,11 @@
 graph_view.py — Interactive matplotlib canvas for the LoRa mesh network.
 
 Handles:
-  - Node rendering (colour-coded by state)
+  - Node rendering (colour-coded by state, including malicious nodes)
   - Edge rendering (colour-coded by link quality)
   - Node dragging with live edge recalculation
   - Hop-by-hop packet animation
-  - Click-to-place new nodes
+  - Right-click context menu for toggling malicious status
 """
 
 import math
@@ -30,6 +30,7 @@ _NODE_COLORS = {
     "source":      "#2ECC71",   # green
     "destination": "#E74C3C",   # red
     "forwarding":  "#F39C12",   # amber
+    "malicious":   "#8B0000",   # dark red
 }
 
 _LINK_COLORS = {
@@ -82,18 +83,31 @@ class GraphView(tk.Frame):
         self._canvas.mpl_connect("motion_notify_event", self._on_motion)
         self._canvas.mpl_connect("button_release_event", self._on_release)
 
+        # ── Right-click context menu ─────────────────────────────────────
+        self._context_menu = tk.Menu(self, tearoff=0,
+                                     bg="#FFFFFF", fg="#2C3E50",
+                                     font=("Consolas", 10))
+        self._context_menu.add_command(
+            label="Toggle Malicious",
+            command=self._toggle_malicious,
+        )
+        self._context_node = None  # node ID under right-click
+
         self.draw()
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     #  Drawing
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-    def draw(self, highlight_nodes=None, highlight_edges=None):
+    def draw(self, highlight_nodes=None, highlight_edges=None,
+             tampered_edges=None):
         """Redraw the entire graph on the canvas."""
         if highlight_nodes is None:
             highlight_nodes = set()
         if highlight_edges is None:
             highlight_edges = set()
+        if tampered_edges is None:
+            tampered_edges = set()
 
         self._ax.clear()
         self._ax.set_facecolor(_CANVAS_BG)
@@ -130,7 +144,12 @@ class GraphView(tk.Frame):
             lw = 1.2
             alpha = 0.5
 
-            if edge_key in highlight_edges or edge_key_rev in highlight_edges:
+            # Tampered edge — brief red highlight
+            if edge_key in tampered_edges or edge_key_rev in tampered_edges:
+                color = "#8B0000"
+                lw = 3.0
+                alpha = 1.0
+            elif edge_key in highlight_edges or edge_key_rev in highlight_edges:
                 color = "#E0AF68"
                 lw = 2.8
                 alpha = 1.0
@@ -146,7 +165,9 @@ class GraphView(tk.Frame):
         # ── Draw nodes ───────────────────────────────────────────────────
         for nid, node in engine.nodes.items():
             # Determine colour
-            if nid in highlight_nodes:
+            if node.is_malicious:
+                color = _NODE_COLORS["malicious"]
+            elif nid in highlight_nodes:
                 color = _NODE_COLORS["forwarding"]
             elif nid == self._source_id:
                 color = _NODE_COLORS["source"]
@@ -156,11 +177,12 @@ class GraphView(tk.Frame):
                 color = _NODE_COLORS["default"]
 
             # Node circle
+            border = "#FF0000" if node.is_malicious else _NODE_BORDER
             circle = plt.Circle(
                 (node.x, node.y), 14,
                 facecolor=color,
-                edgecolor=_NODE_BORDER,
-                linewidth=1.5,
+                edgecolor=border,
+                linewidth=2.0 if node.is_malicious else 1.5,
                 zorder=3,
             )
             self._ax.add_patch(circle)
@@ -174,10 +196,22 @@ class GraphView(tk.Frame):
                 zorder=4,
             )
 
+            # Malicious warning indicator
+            if node.is_malicious:
+                self._ax.text(
+                    node.x, node.y + 20, "⚠",
+                    ha="center", va="center",
+                    fontsize=10,
+                    color="#FF0000",
+                    zorder=5,
+                )
+
         # ── Title / environment indicator ────────────────────────────────
+        algo_name = engine.get_strategy_name()
         self._ax.text(
             10, 590,
-            f"Environment: {engine.current_environment.name}",
+            f"Environment: {engine.current_environment.name}  |  "
+            f"Algorithm: {algo_name}",
             fontsize=9,
             color="#7F8C8D",
             zorder=5,
@@ -222,6 +256,21 @@ class GraphView(tk.Frame):
         if event.inaxes != self._ax or event.xdata is None:
             return
 
+        # Right-click — show context menu
+        if event.button == 3:
+            hit = self._hit_test(event.xdata, event.ydata)
+            if hit:
+                self._context_node = hit
+                # Convert matplotlib coords to tkinter screen coords
+                tk_widget = self._canvas.get_tk_widget()
+                # Get the pixel position from the matplotlib event
+                x_px = int(event.x)
+                y_px = int(tk_widget.winfo_height() - event.y)
+                screen_x = tk_widget.winfo_rootx() + x_px
+                screen_y = tk_widget.winfo_rooty() + y_px
+                self._context_menu.tk_popup(screen_x, screen_y)
+            return
+
         hit = self._hit_test(event.xdata, event.ydata)
         if hit:
             self._dragging_node = hit
@@ -253,6 +302,23 @@ class GraphView(tk.Frame):
             self.draw()
 
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    #  Context menu — toggle malicious
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    def _toggle_malicious(self):
+        """Toggle malicious status on the right-clicked node."""
+        nid = self._context_node
+        if nid and nid in self.engine.nodes:
+            node = self.engine.nodes[nid]
+            is_mal = node.toggle_malicious()
+            status = "MALICIOUS" if is_mal else "normal"
+            if self.logger:
+                self.logger.log(
+                    f"Node {nid} set to {status}", tag="system"
+                )
+            self.draw()
+
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     #  Packet animation
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -262,13 +328,17 @@ class GraphView(tk.Frame):
         Each forwarded/delivered event highlights the relevant edge and nodes.
         Calls *callback* when animation is complete.
         """
-        # Collect animation steps: each step is (from_node, to_node, is_final)
+        # Collect animation steps
         steps = []
         for etype, detail in events:
             if etype == "forwarded":
-                steps.append((detail["from"], detail["to"], False))
+                steps.append((detail["from"], detail["to"], "forward"))
             elif etype == "delivered":
-                steps.append((None, detail["node"], True))
+                steps.append((None, detail["node"], "deliver"))
+            elif etype == "tampered":
+                steps.append((None, detail["node"], "tamper"))
+            elif etype == "integrity_failure":
+                steps.append((None, detail["node"], "integrity"))
 
         if not steps:
             self.draw()
@@ -281,6 +351,7 @@ class GraphView(tk.Frame):
         self._anim_callback = callback
         self._anim_highlight_nodes = set()
         self._anim_highlight_edges = set()
+        self._anim_tampered_edges = set()
 
         # Start the animation timer
         self._run_next_anim_step()
@@ -293,12 +364,15 @@ class GraphView(tk.Frame):
             return
 
         step = self._anim_steps[self._anim_step_idx]
-        from_node, to_node, is_final = step
+        from_node, to_node, step_type = step
 
-        if is_final:
-            # Delivery — highlight destination
+        if step_type == "deliver":
             self._anim_highlight_nodes.add(to_node)
-        else:
+        elif step_type == "tamper":
+            self._anim_highlight_nodes.add(to_node)
+        elif step_type == "integrity":
+            self._anim_highlight_nodes.add(to_node)
+        elif step_type == "forward":
             self._anim_highlight_nodes.add(from_node)
             self._anim_highlight_nodes.add(to_node)
             self._anim_highlight_edges.add((from_node, to_node))
@@ -306,6 +380,7 @@ class GraphView(tk.Frame):
         self.draw(
             highlight_nodes=self._anim_highlight_nodes,
             highlight_edges=self._anim_highlight_edges,
+            tampered_edges=self._anim_tampered_edges,
         )
 
         self._anim_step_idx += 1
@@ -316,6 +391,7 @@ class GraphView(tk.Frame):
         """Clean up after animation completes."""
         self._anim_highlight_nodes = set()
         self._anim_highlight_edges = set()
+        self._anim_tampered_edges = set()
         self.draw()
         if self._anim_callback:
             self._anim_callback()

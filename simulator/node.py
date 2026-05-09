@@ -26,6 +26,11 @@ class LoRaNode:
         self.received_packets = set()       # set of packet IDs already processed
         self.is_malicious = False            # reserved for optional enhancement
 
+    def toggle_malicious(self):
+        """Toggle this node's malicious status."""
+        self.is_malicious = not self.is_malicious
+        return self.is_malicious
+
     # ── Duplicate filtering ──────────────────────────────────────────────
 
     def has_seen(self, packet_id):

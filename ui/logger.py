@@ -16,6 +16,7 @@ _TAG_COLORS = {
     "drop":      "#E74C3C",   # red   — signal loss / TTL expiry
     "duplicate": "#E67E22",   # amber — duplicate discards
     "system":    "#2980B9",   # blue  — system messages
+    "security":  "#8B0000",   # dark red — malicious / integrity events
 }
 
 
@@ -124,6 +125,24 @@ class LogPanel(tk.Frame):
                     f"Packet {detail['packet_id']} discarded - "
                     f"duplicate at {detail['node']}",
                     tag="duplicate",
+                )
+            elif etype == "malicious_drop":
+                self.log(
+                    f"⚠ Packet {detail['packet_id']} DROPPED - "
+                    f"malicious node {detail['node']} silently dropped packet",
+                    tag="security",
+                )
+            elif etype == "tampered":
+                self.log(
+                    f"⚠ Packet {detail['packet_id']} TAMPERED - "
+                    f"malicious node {detail['node']} corrupted payload integrity",
+                    tag="security",
+                )
+            elif etype == "integrity_failure":
+                self.log(
+                    f"🛡 Packet {detail['packet_id']} REJECTED - "
+                    f"integrity check failed at {detail['node']}",
+                    tag="security",
                 )
 
     # ── Internal ─────────────────────────────────────────────────────────

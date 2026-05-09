@@ -31,6 +31,18 @@ class MetricsTracker:
     def record_duplicate(self):
         self.duplicate_discards += 1
 
+    def record_forwarding_op(self):
+        """Record a single forwarding operation (used for overhead & energy)."""
+        self.forwarding_ops += 1
+
+    def record_integrity_failure(self):
+        """Record detection of a tampered packet."""
+        self.integrity_failures += 1
+
+    def record_tampered_drop(self):
+        """Record a packet dropped due to malicious tampering."""
+        self.tampered_drops += 1
+
     # ── Computed properties ──────────────────────────────────────────────
 
     @property
@@ -53,6 +65,11 @@ class MetricsTracker:
             return 0.0
         return sum(self._latencies) / len(self._latencies)
 
+    @property
+    def estimated_energy(self):
+        """Estimated energy usage (1 unit per forwarding operation)."""
+        return self.forwarding_ops
+
     # ── Reset ────────────────────────────────────────────────────────────
 
     def reset(self):
@@ -61,6 +78,9 @@ class MetricsTracker:
         self.signal_loss_drops = 0
         self.ttl_expiry_drops = 0
         self.duplicate_discards = 0
+        self.forwarding_ops = 0
+        self.integrity_failures = 0
+        self.tampered_drops = 0
         self._hop_counts = []
         self._latencies = []
 
@@ -77,4 +97,24 @@ class MetricsTracker:
             "TTL Expiry Drops": self.ttl_expiry_drops,
             "Duplicate Discards": self.duplicate_discards,
             "Avg Latency": f"{self.average_latency:.1f} ms",
+            "Forwarding Ops": self.forwarding_ops,
+            "Estimated Energy": self.estimated_energy,
+            "Integrity Failures": self.integrity_failures,
+            "Tampered Drops": self.tampered_drops,
+        }
+
+    def benchmark_snapshot(self):
+        """Return a dict of raw numeric metrics for benchmark comparison."""
+        return {
+            "Packets Sent": self.packets_sent,
+            "Packets Delivered": self.packets_delivered,
+            "Delivery Rate": round(self.delivery_rate, 2),
+            "Avg Hop Count": round(self.average_hop_count, 2),
+            "Forwarding Overhead": self.forwarding_ops,
+            "Duplicate Packets": self.duplicate_discards,
+            "Packets Dropped": self.signal_loss_drops + self.ttl_expiry_drops,
+            "Estimated Energy": self.estimated_energy,
+            "Integrity Failures": self.integrity_failures,
+            "Tampered Drops": self.tampered_drops,
+            "Avg Latency": round(self.average_latency, 2),
         }

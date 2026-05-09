@@ -6,6 +6,7 @@ Assembles the simulation engine, graph canvas, control panel, and log panel
 into a single tkinter application window.
 """
 
+import os
 import sys
 import tkinter as tk
 from tkinter import ttk
@@ -80,6 +81,10 @@ def main():
 
     # ── Create the simulation engine ─────────────────────────────────────
     engine = SimulationEngine()
+
+    # ── Ensure outputs directory exists ──────────────────────────────────
+    outputs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs")
+    os.makedirs(outputs_dir, exist_ok=True)
 
     # ── Layout: left canvas (70%) | right panel (30%) ────────────────────
     main_pane = tk.PanedWindow(
